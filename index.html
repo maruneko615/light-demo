@@ -178,10 +178,12 @@
         const spectrumKeys = ['v', 'b', 'c', 'g', 'y', 'o', 'r'];
 
         // --- Canvas 圖片處理變數 ---
-        let origImageData = null; // 存放原始像素
-        let maskImageData = null; // 存放遮罩像素
-        let imgWidth = 0;
-        let imgHeight = 0;
+        let origImageObj = null;
+        let maskImageObj = null;
+        let origImageData = null;
+        let maskImageData = null;
+        let cachedW = 0;
+        let cachedH = 0;
 
         // --- 切換模式 (圓球 vs 圖片) ---
         function setMode(mode) {
@@ -217,6 +219,45 @@
         }
 
         // --- 處理圖片上傳與 Canvas 繪製 ---
+        function refreshImageCache() {
+            if (!origImageObj) return;
+
+            const maxDim = 600; // 限制最大寬高以維持效能
+            let w = origImageObj.width;
+            let h = origImageObj.height;
+            
+            if (w > maxDim || h > maxDim) {
+                if (w > h) { h = Math.round(h * (maxDim / w)); w = maxDim; } 
+                else { w = Math.round(w * (maxDim / h)); h = maxDim; }
+            }
+
+            cachedW = w;
+            cachedH = h;
+
+            const offCanvas = document.createElement('canvas');
+            offCanvas.width = w;
+            offCanvas.height = h;
+            const ctx = offCanvas.getContext('2d', { willReadFrequently: true });
+
+            // 繪製原圖並提取像素
+            ctx.drawImage(origImageObj, 0, 0, w, h);
+            origImageData = ctx.getImageData(0, 0, w, h);
+
+            // 如果有遮罩，繪製並提取像素 (自動縮放至與原圖一致)
+            if (maskImageObj) {
+                ctx.clearRect(0, 0, w, h);
+                ctx.drawImage(maskImageObj, 0, 0, w, h);
+                maskImageData = ctx.getImageData(0, 0, w, h);
+            } else {
+                maskImageData = null;
+            }
+
+            const renderCanvas = document.getElementById('render-canvas');
+            renderCanvas.width = w;
+            renderCanvas.height = h;
+            document.getElementById('canvas-placeholder').style.display = 'none';
+        }
+
         function handleImageUpload(type, event) {
             const file = event.target.files[0];
             if (!file) return;
@@ -225,51 +266,9 @@
             reader.onload = function(e) {
                 const img = new Image();
                 img.onload = function() {
-                    const maxDim = 600; // 限制最大寬高以維持效能
-                    let w = img.width;
-                    let h = img.height;
-                    
-                    if (w > maxDim || h > maxDim) {
-                        if (w > h) { h = Math.round(h * (maxDim / w)); w = maxDim; } 
-                        else { w = Math.round(w * (maxDim / h)); h = maxDim; }
-                    }
-
-                    // 建立離線 Canvas 來擷取像素
-                    const offCanvas = document.createElement('canvas');
-                    offCanvas.width = w;
-                    offCanvas.height = h;
-                    const ctx = offCanvas.getContext('2d', { willReadFrequently: true });
-                    ctx.drawImage(img, 0, 0, w, h);
-                    
-                    if (type === 'orig') {
-                        imgWidth = w;
-                        imgHeight = h;
-                        origImageData = ctx.getImageData(0, 0, w, h);
-                        
-                        // 設定顯示 Canvas 的大小
-                        const renderCanvas = document.getElementById('render-canvas');
-                        renderCanvas.width = w;
-                        renderCanvas.height = h;
-                        document.getElementById('canvas-placeholder').style.display = 'none';
-                        
-                        // 若還沒有遮罩，也建立一個全白(無陰影)的空遮罩防呆
-                        if(!maskImageData) {
-                            const emptyMask = new ImageData(w, h);
-                            // 預設填黑 (代表 0% 陰影，也就是全亮面)
-                            for(let i=0; i<emptyMask.data.length; i+=4) {
-                                emptyMask.data[i]=0; emptyMask.data[i+1]=0; emptyMask.data[i+2]=0; emptyMask.data[i+3]=255;
-                            }
-                            maskImageData = emptyMask;
-                        }
-                    } else if (type === 'mask') {
-                        // 確保遮罩縮放至與原圖相同大小
-                        if(imgWidth > 0 && imgHeight > 0) {
-                            offCanvas.width = imgWidth;
-                            offCanvas.height = imgHeight;
-                            ctx.drawImage(img, 0, 0, imgWidth, imgHeight);
-                            maskImageData = ctx.getImageData(0, 0, imgWidth, imgHeight);
-                        }
-                    }
+                    if (type === 'orig') origImageObj = img;
+                    if (type === 'mask') maskImageObj = img;
+                    refreshImageCache();
                     updateSimulation();
                 }
                 img.src = e.target.result;
@@ -284,12 +283,7 @@
             const renderCanvas = document.getElementById('render-canvas');
             const ctx = renderCanvas.getContext('2d');
             
-            // 複製一份新的 ImageData 用來輸出
-            const outData = new ImageData(
-                new Uint8ClampedArray(origImageData.data),
-                origImageData.width,
-                origImageData.height
-            );
+            const outData = new ImageData(cachedW, cachedH);
             
             const origPixels = origImageData.data;
             const maskPixels = maskImageData ? maskImageData.data : null;
@@ -297,7 +291,6 @@
             const invertMask = document.getElementById('invert-mask').checked;
 
             for (let i = 0; i < origPixels.length; i += 4) {
-                // 讀取原圖固有色
                 const r = origPixels[i];
                 const g = origPixels[i+1];
                 const b = origPixels[i+2];
@@ -305,10 +298,9 @@
 
                 if (a === 0) continue; // 忽略透明像素
 
-                // 讀取遮罩強度 (以 R 通道代表亮度)
                 let shadowWeight = 0; // 0 = 全亮面, 1 = 全陰影
                 if (maskPixels) {
-                    shadowWeight = maskPixels[i] / 255.0;
+                    shadowWeight = maskPixels[i] / 255.0; // 讀取 R 通道
                     if (invertMask) shadowWeight = 1.0 - shadowWeight;
                 }
 
@@ -326,12 +318,11 @@
                 outPixels[i]   = Math.min(255, litR * (1 - shadowWeight) + shadR * shadowWeight);
                 outPixels[i+1] = Math.min(255, litG * (1 - shadowWeight) + shadG * shadowWeight);
                 outPixels[i+2] = Math.min(255, litB * (1 - shadowWeight) + shadB * shadowWeight);
-                // alpha 保持原圖
+                outPixels[i+3] = a; // 保持原始 Alpha 透明度
             }
             
             ctx.putImageData(outData, 0, 0);
         }
-
 
         // --- 原有邏輯 ---
         function updateCustomColor(hex) {
@@ -377,13 +368,13 @@
         function setScenario(type) {
             if (type === 'noon') {
                 setSpectrumSliders('main', [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
-                setSpectrumSliders('amb',  [0.9, 1.0, 0.9, 0.7, 0.5, 0.4, 0.3]);
+                setSpectrumSliders('amb',  [0.45, 0.5, 0.45, 0.35, 0.25, 0.2, 0.15]); // 原本值減半
             } else if (type === 'sunset') {
                 setSpectrumSliders('main', [0.0, 0.0, 0.1, 0.2, 0.6, 0.9, 1.0]);
-                setSpectrumSliders('amb',  [0.8, 1.0, 0.7, 0.4, 0.3, 0.2, 0.1]);
+                setSpectrumSliders('amb',  [0.4, 0.5, 0.35, 0.2, 0.15, 0.1, 0.05]); // 原本值減半
             } else if (type === 'overcast') {
                 setSpectrumSliders('main', [0.9, 1.0, 0.9, 0.8, 0.7, 0.6, 0.6]);
-                setSpectrumSliders('amb',  [0.8, 0.9, 0.8, 0.6, 0.5, 0.4, 0.4]);
+                setSpectrumSliders('amb',  [0.4, 0.45, 0.4, 0.3, 0.25, 0.2, 0.2]); // 原本值減半
             }
             updateSimulation();
         }
